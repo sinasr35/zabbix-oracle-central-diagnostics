@@ -1,0 +1,168 @@
+// Site-specific policy: change these two constants if required.
+var ROOT_DELIVERY_CHECK = true;
+var ROOT_DELIVERY_SYSTEM = 'Collab';
+
+// Prefer the primary IP-based Zabbix agent interface, then other IP-based
+// interfaces. DNS-only hosts have no confirmed IP in this API response.
+function sourceIP(h) {
+    if (!Array.isArray(h.interfaces)) return 'N/A';
+    var candidates = h.interfaces.filter(function(i) {
+        var ip = String(i.ip || '').trim();
+        return String(i.useip) === '1' && ip && ip !== '0.0.0.0' && ip !== '::';
+    });
+    function rank(i) {
+        return (String(i.type) === '1' ? 0 : 2) + (String(i.main) === '1' ? 0 : 1);
+    }
+    candidates.sort(function(a,b) {
+        var d = rank(a)-rank(b);
+        if (d) return d;
+        var x = String(a.interfaceid || ''), y = String(b.interfaceid || '');
+        return x < y ? -1 : x > y ? 1 : 0;
+    });
+    return candidates.length ? String(candidates[0].ip).trim() : 'N/A';
+}
+
+function identity(h, ip) {
+    return 'Host: ' + String(h.host).replace(/[\r\n]+/g, ' ') + '\nIP: ' + ip;
+}
+
+var data = JSON.parse(value);
+if (!data || data.error) {
+    throw new Error('Zabbix API returned an error: ' + JSON.stringify(data && data.error));
+}
+if (!Array.isArray(data.result) || !data.result.length) {
+    throw new Error('No monitored hosts returned by API');
+}
+
+function unique(a, v) {
+    if (a.indexOf(v) < 0) a.push(v);
+}
+
+function clean(raw) {
+    var s = String(raw || '').replace(/\s+/g, ' ').trim();
+    s = s.replace(/\s*See\s+(?:https?:\/\/\S+|\[documentation link\])\s+for\s+help\b[.!]?/gi, ' ');
+    s = s.replace(/\b(password|passwd|pwd|token|secret)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1=[hidden]');
+    return s.replace(/\s+/g, ' ').trim();
+}
+
+function normalizeMessage(s) {
+    return s.replace(/^[\s:]+/, '').replace(/\s+/g, ' ').trim();
+}
+
+function extractPairs(raw) {
+    var s = clean(raw);
+    var re = /\b(?:DPI-\d{4}|DPY-\d{4}|ORA-\d{5}|TNS-\d{5})\b/gi;
+    var matches = [], m, result = [], i, code, end, message;
+    while ((m = re.exec(s)) !== null) {
+        matches.push({code: m[0].toUpperCase(), start: m.index, end: re.lastIndex});
+    }
+    for (i = 0; i < matches.length; i++) {
+        code = matches[i].code;
+        if (code === 'ORA-00000') continue;
+        end = i + 1 < matches.length ? matches[i + 1].start : s.length;
+        message = normalizeMessage(s.substring(matches[i].end, end));
+        result.push([code, message]);
+    }
+    if (!result.length) result.push(['UNKNOWN', s || 'No error text returned.']);
+    return result;
+}
+
+function meaning(c) {
+    var m = {
+        'DPI-1047': 'Oracle Client library cannot be loaded.',
+        'ORA-01017': 'Oracle login failed.',
+        'ORA-01005': 'Oracle password was not provided.',
+        'ORA-28000': 'Oracle account is locked.',
+        'ORA-28001': 'Oracle password has expired.',
+        'ORA-12541': 'Oracle listener cannot be reached.',
+        'ORA-12514': 'Oracle listener does not know the requested service.',
+        'ORA-12505': 'Oracle listener does not know the requested SID.',
+        'ORA-12154': 'Oracle connection name cannot be resolved.',
+        'ORA-12170': 'Oracle connection timed out.',
+        'ORA-01031': 'Oracle user has insufficient permissions.',
+        'ORA-00942': 'Database object is missing or inaccessible.'
+    };
+    if (m[c]) return m[c];
+    if (/^DPI-/.test(c)) return 'Oracle Client or driver error.';
+    if (/^(ORA-|TNS-)/.test(c)) return 'Oracle database or connection error.';
+    if (/^DPY-/.test(c)) return 'Oracle driver error.';
+    return 'Discovery failed. Review the full error.';
+}
+
+function report(h, ip) {
+    if (!Array.isArray(h.discoveryRules)) throw new Error('Discovery rules missing for host ID ' + h.hostid);
+    var enabled = 0, pairs = [], seen = {}, codes = [], teams = [];
+    h.discoveryRules.forEach(function(r) {
+        if (typeof r.key_ !== 'string') throw new Error('Missing discovery key for host ID ' + h.hostid);
+        if (!/^oracle\./i.test(r.key_)) return;
+        if (String(r.status) !== '0' && String(r.status) !== '1') throw new Error('Invalid discovery status for host ID ' + h.hostid);
+        if (String(r.status) !== '0') return;
+        enabled++;
+        if (String(r.state) !== '0' && String(r.state) !== '1') throw new Error('Invalid discovery state for host ID ' + h.hostid);
+        if (String(r.state) !== '1') return;
+        extractPairs(r.error).forEach(function(pair) {
+            var k = JSON.stringify(pair);
+            if (!Object.prototype.hasOwnProperty.call(seen, k)) {
+                seen[k] = true;
+                pairs.push(pair);
+                unique(codes, pair[0]);
+            }
+        });
+    });
+    if (!enabled) return 'ERROR | NOTIFY: Zabbix Admin | CODE: NO_ORACLE_RULES\n\n' + identity(h, ip) + '\n\nNo enabled Oracle discovery rules found. Check template, API access and host group.';
+    if (!pairs.length) return 'OK';
+
+    pairs.sort(function(a, b) {
+        if (a[0] !== b[0]) return a[0] < b[0] ? -1 : 1;
+        return a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0;
+    });
+    codes.sort();
+    var hasOS = codes.some(function(c) { return /^DPI-/.test(c); });
+    if (hasOS) {
+        unique(teams, 'Zabbix Admin');
+        if (!ROOT_DELIVERY_CHECK) unique(teams, 'OS Team');
+    }
+    var checkRoot = hasOS && ROOT_DELIVERY_CHECK;
+    if (codes.some(function(c) { return /^(ORA-|TNS-)/.test(c); })) unique(teams, 'Database Team (DBA)');
+    if (codes.some(function(c) { return c === 'UNKNOWN' || /^DPY-/.test(c); })) {
+        unique(teams, 'Monitoring Team'); unique(teams, 'Zabbix Admin');
+    }
+    var contact = teams.join(' + ');
+    var notify = contact + (checkRoot ? ' + OS Team (only if Root Delivered)' : '');
+    var lines = ['ERROR | ' + (checkRoot ? 'CHECK ' + ROOT_DELIVERY_SYSTEM.toUpperCase() + ' FIRST | ' : '') + 'NOTIFY: ' + notify + ' | CODE: ' + codes.join(' + '), '', identity(h, ip), '', 'Discovery errors may not be the current connection cause.'];
+    codes.forEach(function(c) {
+        lines.push('', 'ERROR: ' + c, 'Meaning: ' + meaning(c));
+        pairs.forEach(function(p) {
+            if (p[0] === c) lines.push('Error details: ' + p[0] + (p[1] ? ': ' + p[1] : ''));
+        });
+    });
+    if (checkRoot) {
+        lines.push('', 'MANDATORY ROOT DELIVERY CHECK',
+            'Check the server Root Deliver status in ' + ROOT_DELIVERY_SYSTEM + ' before notifying the OS Team.',
+            'NOT Root Delivered: Notify the Zabbix Admin only for the OS-related error.',
+            'Root Delivered: Notify the OS Team and Zabbix Admin for the OS-related error.',
+            'If the status cannot be confirmed, contact the Zabbix Admin before notifying the OS Team.');
+    }
+    lines.push('', 'REQUIRED ACTIONS',
+        '1. Review the complete original error text for all affected discoveries.',
+        '2. Send the full error to the monitoring group after removing secrets.',
+        checkRoot ? '3. Call ' + contact + ' by phone. Call the OS Team only if Root Delivered is confirmed in ' + ROOT_DELIVERY_SYSTEM + '.' : '3. Call ' + contact + ' by phone.',
+        '4. Confirm receipt and follow up.');
+    return lines.join('\n');
+}
+
+var out = {hosts: [], reports: {}, health: 1};
+data.result.forEach(function(h) {
+    var id = String(h.hostid || '');
+    if (!/^\d+$/.test(id) || typeof h.host !== 'string' || !h.host) throw new Error('Invalid host record');
+    if (Object.prototype.hasOwnProperty.call(out.reports, id)) throw new Error('Duplicate host ID ' + id);
+    var ip = sourceIP(h);
+    out.hosts.push({'{#ORACLE.HOSTID}': id, '{#ORACLE.HOST}': h.host, '{#ORACLE.NAME}': String(h.name || h.host), '{#ORACLE.IP}': ip});
+    out.reports[id] = report(h, ip);
+});
+out.hosts.sort(function(a, b) {
+    var x = a['{#ORACLE.HOSTID}'], y = b['{#ORACLE.HOSTID}'];
+    return x < y ? -1 : x > y ? 1 : 0;
+});
+return JSON.stringify(out);
+// END OF PREPROCESSING
